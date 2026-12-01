@@ -40,6 +40,11 @@ enum CmdType {
 /// WD1793 status bits.
 const ST_BUSY: u8 = 0x01;
 const ST_DRQ: u8 = 0x02;
+const ST_INDEX: u8 = 0x02; // Type I only
+// Technology Research Beta 128 manual, §1.1: the disk rotates at 300 RPM.
+const TSTATES_PER_REVOLUTION: u32 = 3_500_000 / 5;
+// Approximate the index hole with a 2 ms active interval.
+const INDEX_PULSE_TSTATES: u32 = 7_000;
 const ST_RECORD_NOT_FOUND: u8 = 0x10; // Same bit, different meaning for type II/III
 const ST_WRITE_PROTECT: u8 = 0x40;
 const ST_NOT_READY: u8 = 0x80;
@@ -78,6 +83,9 @@ pub struct BetaDisk {
     /// Disk images: up to 4 drives, each optionally loaded.
     /// TRD format: raw sector data, 655,360 bytes.
     disks: [Option<Vec<u8>>; 4],
+    // The enclosing machine snapshot versions this phase separately.
+    #[serde(skip)]
+    rotation: u32,
 }
 
 impl BetaDisk {
@@ -97,20 +105,63 @@ impl BetaDisk {
             intrq: false,
             drq: false,
             disks: [None, None, None, None],
+            rotation: 0,
         }
+    }
+
+    /// Advance the drive index clock by one 3.5 MHz host T-state.
+    pub fn tick_tstate(&mut self) {
+        self.rotation += 1;
+        if self.rotation == TSTATES_PER_REVOLUTION {
+            self.rotation = 0;
+        }
+    }
+
+    /// Phase for the enclosing machine's versioned snapshots.
+    #[must_use]
+    pub fn index_phase(&self) -> u32 {
+        self.rotation
+    }
+
+    /// Restore a saved phase. Returns false for a phase outside a revolution.
+    pub fn restore_index_phase(&mut self, phase: u32) -> bool {
+        if phase >= TSTATES_PER_REVOLUTION {
+            return false;
+        }
+        self.rotation = phase;
+        true
+    }
+
+    /// Reset the controller and ROM latch while retaining inserted disks.
+    pub fn reset(&mut self) {
+        let disks = std::mem::take(&mut self.disks);
+        *self = Self::new();
+        self.disks = disks;
+    }
+
+    /// Return whether a disk is mounted in the given drive.
+    #[must_use]
+    pub fn has_disk(&self, drive: usize) -> bool {
+        self.disks.get(drive).is_some_and(Option::is_some)
     }
 
     /// Load a TRD disk image into a drive (0-3).
     pub fn insert_disk(&mut self, drive: usize, data: Vec<u8>) {
-        if drive < 4 {
+        if drive < self.disks.len() {
+            self.eject_disk(drive);
             self.disks[drive] = Some(data);
         }
     }
 
     /// Remove a disk from a drive.
     pub fn eject_disk(&mut self, drive: usize) {
-        if drive < 4 {
-            self.disks[drive] = None;
+        if let Some(disk) = self.disks.get_mut(drive) {
+            *disk = None;
+            if drive == usize::from(self.drive) && self.drq {
+                self.drq = false;
+                self.intrq = true;
+                self.status = ST_RECORD_NOT_FOUND;
+            }
         }
     }
 
@@ -154,6 +205,16 @@ impl BetaDisk {
                 let mut s = self.status;
                 if !self.disk_ready() {
                     s |= ST_NOT_READY;
+                } else if matches!(
+                    self.command,
+                    CmdType::None
+                        | CmdType::Restore
+                        | CmdType::Seek
+                        | CmdType::Step
+                        | CmdType::ForceInterrupt
+                ) && self.rotation >= TSTATES_PER_REVOLUTION - INDEX_PULSE_TSTATES
+                {
+                    s |= ST_INDEX;
                 }
                 s
             }
@@ -174,7 +235,6 @@ impl BetaDisk {
                         self.status &= !ST_BUSY;
                         self.status &= !ST_DRQ;
                         self.intrq = true;
-                        self.command = CmdType::None;
                     }
                     byte
                 } else {
@@ -206,7 +266,7 @@ impl BetaDisk {
             0xFF => {
                 self.system = val;
                 self.drive = val & 0x03;
-                self.side = if val & 0x10 != 0 { 1 } else { 0 };
+                self.side = u8::from(val & 0x10 == 0);
             }
             _ => {}
         }
@@ -273,7 +333,6 @@ impl BetaDisk {
                 } else {
                     self.status = ST_RECORD_NOT_FOUND;
                     self.intrq = true;
-                    self.command = CmdType::None;
                 }
             }
             // Type II: Write Sector (not implemented — TRD is read-only for now)
@@ -281,7 +340,6 @@ impl BetaDisk {
                 self.command = CmdType::WriteSector;
                 self.status = ST_WRITE_PROTECT;
                 self.intrq = true;
-                self.command = CmdType::None;
             }
             // Type III: Read Address
             0xC0 => {
@@ -289,19 +347,25 @@ impl BetaDisk {
                 self.status = 0;
                 self.data = self.track;
                 self.intrq = true;
-                self.command = CmdType::None;
             }
             // Type III: Read Track / Write Track (not implemented)
-            0xE0 | 0xF0 => {
+            0xE0 => {
+                self.command = CmdType::ReadAddress;
                 self.status = 0;
+                self.intrq = true;
+            }
+            0xF0 => {
+                self.command = CmdType::WriteSector;
+                self.status = ST_WRITE_PROTECT;
                 self.intrq = true;
             }
             // Type IV: Force Interrupt
             0xD0 => {
-                self.command = CmdType::ForceInterrupt;
-                self.status &= !ST_BUSY;
+                if self.status & ST_BUSY == 0 {
+                    self.command = CmdType::ForceInterrupt;
+                }
+                self.status &= !(ST_BUSY | ST_DRQ);
                 self.drq = false;
-                self.command = CmdType::None;
                 if cmd & 0x0F != 0 {
                     self.intrq = true;
                 }
@@ -403,6 +467,56 @@ mod tests {
         beta.execute_command(0x10); // Seek
         assert_eq!(beta.track, 20);
         assert!(beta.intrq);
+    }
+
+    #[test]
+    fn type_i_index_reports_a_pulse_each_revolution_for_inserted_media() {
+        let mut beta = BetaDisk::new();
+        beta.insert_disk(0, vec![0; DISK_SIZE]);
+        beta.write(0x1f, 0x00);
+        for phase in 0..TSTATES_PER_REVOLUTION {
+            if matches!(phase, 0 | 692_999 | 693_000 | 699_999) {
+                let expected = if phase >= 693_000 { ST_INDEX } else { 0 };
+                assert_eq!(beta.read(0x1f) & ST_INDEX, expected, "phase {phase}");
+            }
+            beta.tick_tstate();
+        }
+        assert_eq!(beta.index_phase(), 0);
+        assert_eq!(beta.read(0x1f) & ST_INDEX, 0);
+
+        assert!(beta.restore_index_phase(699_999));
+        assert!(!beta.restore_index_phase(700_000));
+        assert_eq!(beta.read(0x1f) & ST_INDEX, ST_INDEX);
+        beta.eject_disk(0);
+        assert_eq!(beta.read(0x1f) & (ST_INDEX | ST_NOT_READY), ST_NOT_READY);
+    }
+
+    #[test]
+    fn port_ff_selects_both_heads_and_sector_drq_is_independent_of_index() {
+        let mut beta = BetaDisk::new();
+        let mut disk = vec![0; DISK_SIZE];
+        disk[0] = 0x81;
+        disk[TRACK_SIZE] = 0x82;
+        beta.insert_disk(0, disk);
+        assert!(beta.restore_index_phase(699_999));
+
+        for (system, expected) in [(0x1c, 0x81), (0x0c, 0x82)] {
+            beta.write(0xff, system);
+            beta.write(0x1f, 0x80);
+            assert_eq!(beta.read(0x1f) & ST_DRQ, ST_DRQ);
+            assert_eq!(beta.read(0x7f), expected);
+            for _ in 1..SECTOR_SIZE {
+                beta.read(0x7f);
+            }
+            assert_eq!(beta.read(0x1f) & ST_DRQ, 0);
+        }
+
+        beta.write(0x1f, 0xa0);
+        assert_eq!(beta.read(0x1f), ST_WRITE_PROTECT);
+        beta.reset();
+        assert!(beta.has_disk(0));
+        assert!(!beta.trdos_paged);
+        assert_eq!(beta.index_phase(), 0);
     }
 
     #[test]
