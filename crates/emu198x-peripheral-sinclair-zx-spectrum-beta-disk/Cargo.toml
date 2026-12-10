@@ -1,6 +1,6 @@
 [package]
 name = "emu198x-peripheral-sinclair-zx-spectrum-beta-disk"
-description = "Beta 128 disk interface — TR-DOS ROM paging and WD1793 stub used by Russian Spectrum clones"
+description = "Beta 128 disk interface — TR-DOS ROM paging and a read-only WD1793 controller for TRD images, used by Russian Spectrum clones"
 edition.workspace = true
 # Independently versioned, not the workspace lockstep version: this is a
 # published crate whose version communicates *its* changes to consumers, so it
