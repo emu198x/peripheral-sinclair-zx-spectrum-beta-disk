@@ -8,10 +8,9 @@
 /// 3. System register at port $FF (drive select, side, etc.).
 ///
 /// Integrates with each host machine through the `Peripheral` trait
-/// from `emu198x-bus-sinclair-zx-spectrum`. Phase 0.7 moved
-/// `claims_port`, `read`, `write`, and `on_m1` out of inherent
-/// methods and onto the trait, so Pentagon and Scorpion (and any
-/// future host that wires in a Beta disk) drive the interface
+/// from `emu198x-bus-sinclair-zx-spectrum`. `claims_port`, `read`,
+/// `write`, and `on_m1` are trait methods, so Pentagon and Scorpion
+/// (and any other host that wires in a Beta disk) drive the interface
 /// uniformly.
 use emu198x_bus_sinclair_zx_spectrum::Peripheral;
 
