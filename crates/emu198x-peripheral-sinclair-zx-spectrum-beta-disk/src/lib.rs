@@ -14,6 +14,9 @@
 /// uniformly.
 use emu198x_bus_sinclair_zx_spectrum::Peripheral;
 
+mod sector_write;
+use sector_write::{SectorWrite, Step};
+
 /// TRD disk geometry.
 const SECTORS_PER_TRACK: usize = 16;
 const SECTOR_SIZE: usize = 256;
@@ -44,10 +47,20 @@ const ST_INDEX: u8 = 0x02; // Type I only
 const TSTATES_PER_REVOLUTION: u32 = 3_500_000 / 5;
 // Approximate the index hole with a 2 ms active interval.
 const INDEX_PULSE_TSTATES: u32 = 7_000;
+const ST_LOST_DATA: u8 = 0x04; // Type II/III
 const ST_RECORD_NOT_FOUND: u8 = 0x10; // Same bit, different meaning for type II/III
 const ST_WRITE_PROTECT: u8 = 0x40;
 const ST_NOT_READY: u8 = 0x80;
 const ST_TRACK_0: u8 = 0x04; // Type I only
+
+/// The part of the interface that writing adds: which disks may be written, and
+/// a Write Sector command under way. The enclosing machine saves it beside the
+/// [`BetaDisk`], whose own serialized form leaves it out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BetaWriteState {
+    writable: [bool; 4],
+    sector: Option<SectorWrite>,
+}
 
 /// Beta disk interface state.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -85,6 +98,9 @@ pub struct BetaDisk {
     // The enclosing machine snapshot versions this phase separately.
     #[serde(skip)]
     rotation: u32,
+    // Saved separately too, so that older saves keep their layout.
+    #[serde(skip)]
+    writing: BetaWriteState,
 }
 
 impl BetaDisk {
@@ -105,6 +121,7 @@ impl BetaDisk {
             drq: false,
             disks: [None, None, None, None],
             rotation: 0,
+            writing: BetaWriteState::default(),
         }
     }
 
@@ -114,6 +131,116 @@ impl BetaDisk {
         if self.rotation == TSTATES_PER_REVOLUTION {
             self.rotation = 0;
         }
+        if let Some(write) = &mut self.writing.sector {
+            write.wait -= 1;
+            if write.wait == 0 {
+                let write = *write;
+                self.advance_write(write);
+            }
+        }
+    }
+
+    /// Carry out the step whose time has come.
+    fn advance_write(&mut self, write: SectorWrite) {
+        self.writing.sector = match write.step {
+            Step::Find => {
+                self.request_byte();
+                Some(write.await_first())
+            }
+            Step::Missing => {
+                self.end_write(ST_RECORD_NOT_FOUND);
+                None
+            }
+            Step::AwaitFirst if self.drq => {
+                self.end_write(ST_LOST_DATA);
+                None
+            }
+            Step::AwaitFirst => Some(write.first_byte()),
+            Step::Data(index) => {
+                // A byte that did not come in time goes on the disk as zero.
+                let byte = if self.drq {
+                    self.status |= ST_LOST_DATA;
+                    0
+                } else {
+                    self.data
+                };
+                let at = write.offset as usize + usize::from(index);
+                if let Some(cell) = self.disks[usize::from(write.drive)]
+                    .as_mut()
+                    .and_then(|disk| disk.get_mut(at))
+                {
+                    *cell = byte;
+                }
+                if usize::from(index) + 1 < SECTOR_SIZE {
+                    self.request_byte();
+                } else {
+                    self.drq = false;
+                    self.status &= !ST_DRQ;
+                }
+                Some(write.after_byte(index))
+            }
+            Step::Finish if write.multiple => {
+                self.sector = self.sector.wrapping_add(1);
+                Some(self.search_for_sector(true))
+            }
+            Step::Finish => {
+                self.end_write(0);
+                None
+            }
+        };
+    }
+
+    fn request_byte(&mut self) {
+        self.drq = true;
+        self.status |= ST_DRQ;
+    }
+
+    /// End a write, adding `error` to its status.
+    fn end_write(&mut self, error: u8) {
+        self.drq = false;
+        self.status = (self.status & !(ST_BUSY | ST_DRQ)) | error;
+        self.intrq = true;
+    }
+
+    fn search_for_sector(&self, multiple: bool) -> SectorWrite {
+        let length = self.disks[usize::from(self.drive)]
+            .as_ref()
+            .map_or(0, Vec::len);
+        let offset = self
+            .sector_offset()
+            .filter(|offset| offset + SECTOR_SIZE <= length);
+        SectorWrite::search(self.sector, offset, self.drive, multiple, self.rotation)
+    }
+
+    /// The state that writing adds, for the enclosing machine's versioned
+    /// snapshots.
+    #[must_use]
+    pub fn write_state(&self) -> BetaWriteState {
+        self.writing
+    }
+
+    /// Restore a saved write state, once the rest of the interface is back.
+    /// Returns false, changing nothing, for a state that does not fit the
+    /// disks in the drives.
+    pub fn restore_write_state(&mut self, state: BetaWriteState) -> bool {
+        let writable_disks_exist = state
+            .writable
+            .iter()
+            .zip(&self.disks)
+            .all(|(&writable, disk)| !writable || disk.is_some());
+        let write_fits = state.sector.is_none_or(|write| {
+            let drive = usize::from(write.drive);
+            write.is_sound()
+                && state.writable.get(drive) == Some(&true)
+                && self.disks[drive]
+                    .as_ref()
+                    .is_some_and(|disk| write.offset as usize + SECTOR_SIZE <= disk.len())
+        });
+        if !writable_disks_exist || !write_fits {
+            return false;
+        }
+        self.writing = state;
+        true
     }
 
     /// Phase for the enclosing machine's versioned snapshots.
@@ -134,8 +261,10 @@ impl BetaDisk {
     /// Reset the controller and ROM latch while retaining inserted disks.
     pub fn reset(&mut self) {
         let disks = std::mem::take(&mut self.disks);
+        let writable = self.writing.writable;
         *self = Self::new();
         self.disks = disks;
+        self.writing.writable = writable;
     }
 
     /// Return whether a disk is mounted in the given drive.
@@ -144,19 +273,48 @@ impl BetaDisk {
         self.disks.get(drive).is_some_and(Option::is_some)
     }
 
-    /// Load a TRD disk image into a drive (0-3).
+    /// Load a write-protected TRD disk image into a drive (0-3).
     pub fn insert_disk(&mut self, drive: usize, data: Vec<u8>) {
+        self.insert_disk_with_writable(drive, data, false);
+    }
+
+    /// Load a TRD disk image into a drive (0-3), write-protected unless
+    /// `writable`. Writes change this copy only: read it back with
+    /// [`disk`](Self::disk).
+    pub fn insert_disk_with_writable(&mut self, drive: usize, data: Vec<u8>, writable: bool) {
         if drive < self.disks.len() {
             self.eject_disk(drive);
             self.disks[drive] = Some(data);
+            self.writing.writable[drive] = writable;
         }
+    }
+
+    /// The TRD image in a drive, with everything written to it so far.
+    #[must_use]
+    pub fn disk(&self, drive: usize) -> Option<&[u8]> {
+        self.disks.get(drive)?.as_deref()
+    }
+
+    /// Whether the drive holds a disk that may be written.
+    #[must_use]
+    pub fn is_disk_writable(&self, drive: usize) -> bool {
+        self.writing.writable.get(drive) == Some(&true)
     }
 
     /// Remove a disk from a drive.
     pub fn eject_disk(&mut self, drive: usize) {
         if let Some(disk) = self.disks.get_mut(drive) {
             *disk = None;
-            if drive == usize::from(self.drive) && self.drq {
+            self.writing.writable[drive] = false;
+            if self
+                .writing
+                .sector
+                .is_some_and(|write| usize::from(write.drive) == drive)
+            {
+                // Losing READY ends the command.
+                self.writing.sector = None;
+                self.end_write(0);
+            } else if drive == usize::from(self.drive) && self.drq {
                 self.drq = false;
                 self.intrq = true;
                 self.status = ST_RECORD_NOT_FOUND;
@@ -261,7 +419,13 @@ impl BetaDisk {
             0x1F => self.execute_command(val),
             0x3F => self.track = val,
             0x5F => self.sector = val,
-            0x7F => self.data = val,
+            0x7F => {
+                self.data = val;
+                if self.writing.sector.is_some() {
+                    self.drq = false;
+                    self.status &= !ST_DRQ;
+                }
+            }
             0xFF => {
                 self.system = val;
                 self.drive = val & 0x03;
@@ -274,6 +438,10 @@ impl BetaDisk {
     /// Execute a WD1793 command.
     fn execute_command(&mut self, cmd: u8) {
         self.intrq = false;
+        // Any other command replaces a write under way.
+        if self.writing.sector.take().is_some() {
+            self.drq = false;
+        }
 
         match cmd & 0xF0 {
             // Type I: Restore
@@ -334,11 +502,19 @@ impl BetaDisk {
                     self.intrq = true;
                 }
             }
-            // Type II: Write Sector (not implemented — TRD is read-only for now)
+            // Type II: Write Sector
             0xA0 | 0xB0 => {
                 self.command = CmdType::WriteSector;
-                self.status = ST_WRITE_PROTECT;
-                self.intrq = true;
+                if !self.disk_ready() {
+                    self.status = 0; // Reading it adds Not Ready.
+                    self.intrq = true;
+                } else if !self.is_disk_writable(usize::from(self.drive)) {
+                    self.status = ST_WRITE_PROTECT;
+                    self.intrq = true;
+                } else {
+                    self.status = ST_BUSY;
+                    self.writing.sector = Some(self.search_for_sector(cmd & 0x10 != 0));
+                }
             }
             // Type III: Read Address
             0xC0 => {
@@ -347,12 +523,13 @@ impl BetaDisk {
                 self.data = self.track;
                 self.intrq = true;
             }
-            // Type III: Read Track / Write Track (not implemented)
+            // Type III: Read Track (not implemented)
             0xE0 => {
                 self.command = CmdType::ReadAddress;
                 self.status = 0;
                 self.intrq = true;
             }
+            // Type III: Write Track (not implemented, so no disk can be formatted)
             0xF0 => {
                 self.command = CmdType::WriteSector;
                 self.status = ST_WRITE_PROTECT;
