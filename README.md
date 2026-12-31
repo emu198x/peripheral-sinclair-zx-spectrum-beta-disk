@@ -20,10 +20,15 @@ Eastern European Spectrum clones. The crate models:
   while it is paged in.
 - **A WD1793 controller:** the status, track, sector and data registers at
   ports `$1F`, `$3F`, `$5F` and `$7F`. It runs the Type I seek commands,
-  Read Sector, Read Address and Force Interrupt.
+  Read Sector, Write Sector, Read Address and Force Interrupt.
 - **The system register at port `$FF`:** drive and side select, with INTRQ and
   DRQ read back.
-- **Disks:** up to four drives holding `.trd` images of 655,360 bytes.
+- **Write Sector timing:** the first request comes as the sector's ID field
+  passes the head, then one every 32 µs. A host that answers late loses data.
+  Single and multi-sector writes work.
+- **Disks:** up to four drives holding `.trd` images of 655,360 bytes. Each is
+  write-protected unless it goes in with `insert_disk_with_writable`. Writes
+  change the copy in memory, which `disk` returns.
 - **The index hole:** a pulse once per revolution, at 300 RPM, driven by the
   host's T-state clock.
 
@@ -31,6 +36,10 @@ The crate implements the `Peripheral` trait from
 [`emu198x-bus-sinclair-zx-spectrum`](https://crates.io/crates/emu198x-bus-sinclair-zx-spectrum).
 A machine that owns one calls its hooks from its own bus handler. The crate
 depends on no machine, and it does not hold the TR-DOS ROM.
+
+A machine that saves its state must save `write_state` beside the `BetaDisk`,
+as it does `index_phase`. The serialized `BetaDisk` leaves both out, so its
+layout has not changed.
 
 It models a single Beta 128. The source does not distinguish hardware
 revisions or clone variants, and I have not checked whether any behaves
@@ -57,15 +66,17 @@ is on docs.rs.
 
 The tests are unit tests in
 [`src/lib.rs`](https://github.com/emu198x/peripheral-sinclair-zx-spectrum-beta-disk/blob/main/crates/emu198x-peripheral-sinclair-zx-spectrum-beta-disk/src/lib.rs).
-They name no outside source. The only citation in the source is for the
-rotation speed: the Technology Research *Beta 128* manual, section 1.1, says
-the disk turns at 300 RPM.
+They name no outside source, except for the rotation speed: the Technology
+Research *Beta 128* manual, section 1.1, says the disk turns at 300 RPM. The
+tests for writing are in
+[`tests/write_sector.rs`](https://github.com/emu198x/peripheral-sinclair-zx-spectrum-beta-disk/blob/main/crates/emu198x-peripheral-sinclair-zx-spectrum-beta-disk/tests/write_sector.rs).
 
 | Area | Checked against |
 |---|---|
 | TR-DOS paging and port claiming | The crate's own behaviour; no outside source named |
 | Restore, Seek and Read Sector | The crate's own behaviour; no outside source named |
 | Index pulse and side select | The crate's own behaviour; the 300 RPM figure comes from the *Beta 128* manual, section 1.1 |
+| Write Sector | Byte counts, lost data and the search: Western Digital *WD177X-00* data sheet. Sector order on the track: TR-DOS 5.03's FORMAT |
 
 No test here compares the crate with a real Beta 128 or with another emulator.
 
@@ -75,12 +86,12 @@ Every Emu198x chip shares one issue tracker, in the
 [emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Asinclair-zx-spectrum-beta-disk),
 where this crate's issues carry the
 `chip:sinclair-zx-spectrum-beta-disk` label. This list was last
-checked against it on 10 December 2026.
+checked against it on 31 December 2026.
 
-- **Writes do not work.** Write Sector reports write protect and changes
-  nothing. A write to the data register only updates the register, and no
-  byte reaches a sector. Guest TR-DOS SAVE cannot succeed.
-  ([emu198x#46](https://github.com/emu198x/emu198x/issues/46))
+- **Only Write Sector takes time.** The seek commands, Read Sector and Read
+  Address finish as soon as they are written, and a read never loses data.
+- **Step repeats no direction.** The Step command leaves the track register
+  alone, whichever way the last step went.
 
 ## Uncertainties
 
@@ -88,11 +99,21 @@ These are places where I don't know that the crate is right.
 
 - **The index pulse width.** The source approximates the index hole with a
   2 ms active interval. I have no measurement of the real width.
+- **The WD1793's write timing.** The byte counts come from the data sheet of
+  its successor, the WD177x. I have no Western Digital data sheet for the FD1793.
+- **Where sectors sit on the track.** A `.trd` image does not say, so the crate
+  assumes the layout TR-DOS 5.03 formats. A disk made another way would answer
+  at other times.
 
 ## Not modelled
 
-- **Write Sector** (see the bug above) and **Write Track.** Both report write
-  protect.
+- **Write Track.** It reports write protect, so TR-DOS cannot format a disk.
+- **Damaged sectors.** A write that is stopped part-way leaves its bytes in the
+  image. A real disk would then give a CRC error, which `.trd` cannot record.
+- **The head's own position.** The track register stands for it, so a program
+  that changes the register without a seek reads and writes that track.
+- **Head load delay, side compare and the deleted data mark:** the `E`, `S`, `C`
+  and `a0` bits of a command have no effect.
 - **Read Track.** The command is accepted and behaves as Read Address.
 
 ## Reporting a difference from real hardware
