@@ -10,7 +10,7 @@ checksum = "67dcd2fdc819ab8ac7d18f4ffb012c9a17e0892a3b595e50bdea62150b3baf76"
 
 [[package]]
 name = "emu198x-peripheral-sinclair-zx-spectrum-beta-disk"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "emu198x-bus-sinclair-zx-spectrum",
  "serde",
